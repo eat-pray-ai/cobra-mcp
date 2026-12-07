@@ -5,10 +5,12 @@ package cobramcp
 
 import (
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"io"
 	"testing"
 
+	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -25,6 +27,11 @@ func (c *contextAwareInput) SetContext(ctx context.Context) {
 
 type plainInput struct {
 	Name string `json:"name"`
+}
+
+type structuredOutput struct {
+	Greeting string `json:"greeting"`
+	Count    int    `json:"count"`
 }
 
 type recordingToolExecutionHook struct {
@@ -123,6 +130,177 @@ func TestGenToolHandler(t *testing.T) {
 				)
 				if !errors.Is(err, errBoom) {
 					t.Errorf("error = %v, want %v", err, errBoom)
+				}
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, tt.run)
+	}
+}
+
+func TestGenStructuredToolHandler(t *testing.T) {
+	errBoom := errors.New("boom")
+
+	tests := []struct {
+		name string
+		run  func(t *testing.T)
+	}{
+		{
+			name: "returns typed output and populates StructuredContent via AddTool",
+			run: func(t *testing.T) {
+				ctx := t.Context()
+				server := newServer(&Config{
+					Implementation: &mcp.Implementation{Name: "test", Version: "1.0.0"},
+				})
+				mcp.AddTool(
+					server,
+					&mcp.Tool{
+						Name: "greet",
+						InputSchema: &jsonschema.Schema{
+							Type: "object",
+							Properties: map[string]*jsonschema.Schema{
+								"name": {Type: "string"},
+							},
+						},
+					},
+					GenStructuredToolHandler("greet", func(in plainInput) (structuredOutput, error) {
+						return structuredOutput{Greeting: "hi " + in.Name, Count: 1}, nil
+					}),
+				)
+
+				t1, t2 := mcp.NewInMemoryTransports()
+				if _, err := server.Connect(ctx, t1, nil); err != nil {
+					t.Fatalf("server.Connect: %v", err)
+				}
+				client := mcp.NewClient(&mcp.Implementation{Name: "client", Version: "1.0.0"}, nil)
+				cs, err := client.Connect(ctx, t2, nil)
+				if err != nil {
+					t.Fatalf("client.Connect: %v", err)
+				}
+				defer func() { _ = cs.Close() }()
+
+				res, err := cs.CallTool(ctx, &mcp.CallToolParams{
+					Name:      "greet",
+					Arguments: map[string]any{"name": "world"},
+				})
+				if err != nil {
+					t.Fatalf("CallTool: %v", err)
+				}
+				if res.IsError {
+					t.Fatalf("unexpected tool error: %+v", res.Content)
+				}
+				if res.StructuredContent == nil {
+					t.Fatal("expected StructuredContent to be populated")
+				}
+				raw, err := json.Marshal(res.StructuredContent)
+				if err != nil {
+					t.Fatalf("marshal structured content: %v", err)
+				}
+				var got structuredOutput
+				if err := json.Unmarshal(raw, &got); err != nil {
+					t.Fatalf("unmarshal structured content: %v", err)
+				}
+				if got.Greeting != "hi world" || got.Count != 1 {
+					t.Errorf("got %+v, want {Greeting:hi world Count:1}", got)
+				}
+			},
+		},
+		{
+			name: "injects context and runs execution hook",
+			run: func(t *testing.T) {
+				t.Cleanup(func() { SetDefaultToolExecutionHook(nil) })
+
+				var events []string
+				SetDefaultToolExecutionHook(recordingToolExecutionHook{
+					before: func(ctx context.Context, toolName string, input any) error {
+						events = append(events, "before")
+						got := input.(contextAwareInput)
+						if got.ctx.Value(ctxKey{}) != "injected" {
+							t.Errorf("BeforeTool context value = %v, want injected", got.ctx.Value(ctxKey{}))
+						}
+						return nil
+					},
+					after: func(ctx context.Context, toolName string, input any, err error) {
+						events = append(events, "after")
+						if err != nil {
+							t.Errorf("AfterTool err = %v, want nil", err)
+						}
+					},
+				})
+
+				handler := GenStructuredToolHandler(
+					"struct-tool",
+					func(in contextAwareInput) (structuredOutput, error) {
+						events = append(events, "op")
+						return structuredOutput{Greeting: in.Name, Count: 2}, nil
+					},
+				)
+
+				ctx := context.WithValue(t.Context(), ctxKey{}, "injected")
+				res, out, err := handler(ctx, &mcp.CallToolRequest{}, contextAwareInput{Name: "ok"})
+				if err != nil {
+					t.Fatalf("handler error: %v", err)
+				}
+				if res != nil {
+					t.Errorf("expected nil CallToolResult (let SDK populate), got %+v", res)
+				}
+				if out.Greeting != "ok" || out.Count != 2 {
+					t.Errorf("out = %+v, want {Greeting:ok Count:2}", out)
+				}
+				want := []string{"before", "op", "after"}
+				if len(events) != len(want) {
+					t.Fatalf("events = %v, want %v", events, want)
+				}
+				for i := range want {
+					if events[i] != want[i] {
+						t.Fatalf("events = %v, want %v", events, want)
+					}
+				}
+			},
+		},
+		{
+			name: "hook blocks execution",
+			run: func(t *testing.T) {
+				t.Cleanup(func() { SetDefaultToolExecutionHook(nil) })
+
+				errBlocked := errors.New("blocked")
+				opCalled := false
+				SetDefaultToolExecutionHook(recordingToolExecutionHook{
+					before: func(context.Context, string, any) error { return errBlocked },
+				})
+
+				handler := GenStructuredToolHandler(
+					"struct-tool",
+					func(in plainInput) (structuredOutput, error) {
+						opCalled = true
+						return structuredOutput{}, nil
+					},
+				)
+
+				_, _, err := handler(t.Context(), &mcp.CallToolRequest{}, plainInput{Name: "x"})
+				if !errors.Is(err, errBlocked) {
+					t.Fatalf("err = %v, want %v", err, errBlocked)
+				}
+				if opCalled {
+					t.Fatal("op called after BeforeTool error")
+				}
+			},
+		},
+		{
+			name: "op error is propagated",
+			run: func(t *testing.T) {
+				handler := GenStructuredToolHandler(
+					"struct-tool",
+					func(in plainInput) (structuredOutput, error) {
+						return structuredOutput{}, errBoom
+					},
+				)
+
+				_, _, err := handler(t.Context(), &mcp.CallToolRequest{}, plainInput{Name: "x"})
+				if !errors.Is(err, errBoom) {
+					t.Errorf("err = %v, want %v", err, errBoom)
 				}
 			},
 		},
@@ -263,7 +441,7 @@ func TestGenToolHandlerWithMRTR(t *testing.T) {
 				handler := GenToolHandlerWithMRTR(
 					"test-tool",
 					func(ctx context.Context, req *mcp.CallToolRequest, input plainInput, w io.Writer) (*mcp.CallToolResult, error) {
-						if req.Params.InputResponses == nil {
+						if len(req.Params.InputResponses) == 0 {
 							return &mcp.CallToolResult{
 								InputRequests: mcp.InputRequestMap{
 									"confirm": &mcp.ElicitParams{Message: "proceed?"},
@@ -276,7 +454,6 @@ func TestGenToolHandlerWithMRTR(t *testing.T) {
 					},
 				)
 
-				// First call: no InputResponses → MRTR
 				result, _, err := handler(
 					t.Context(),
 					&mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{}},
@@ -292,7 +469,6 @@ func TestGenToolHandlerWithMRTR(t *testing.T) {
 					t.Errorf("RequestState = %q, want %q", result.RequestState, "state-1")
 				}
 
-				// Second call: with InputResponses → normal completion
 				result, _, err = handler(
 					t.Context(),
 					&mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{
@@ -595,15 +771,18 @@ func TestGenPromptHandler(t *testing.T) {
 	tests := []struct {
 		name         string
 		promptName   string
-		op           func(*mcp.GetPromptRequest) ([]*mcp.PromptMessage, error)
+		op           func(context.Context, *mcp.GetPromptRequest) ([]*mcp.PromptMessage, error)
 		args         map[string]string
 		wantErr      error
 		wantMessages []*mcp.PromptMessage
 	}{
 		{
-			name:       "success with arguments",
+			name:       "success with arguments and context",
 			promptName: "greet",
-			op: func(req *mcp.GetPromptRequest) ([]*mcp.PromptMessage, error) {
+			op: func(ctx context.Context, req *mcp.GetPromptRequest) ([]*mcp.PromptMessage, error) {
+				if ctx.Value(ctxKey{}) != "injected" {
+					t.Errorf("context value = %v, want injected", ctx.Value(ctxKey{}))
+				}
 				return []*mcp.PromptMessage{
 					{
 						Role:    "user",
@@ -622,7 +801,7 @@ func TestGenPromptHandler(t *testing.T) {
 		{
 			name:       "multi-message conversation",
 			promptName: "review",
-			op: func(req *mcp.GetPromptRequest) ([]*mcp.PromptMessage, error) {
+			op: func(_ context.Context, req *mcp.GetPromptRequest) ([]*mcp.PromptMessage, error) {
 				return []*mcp.PromptMessage{
 					{
 						Role:    "user",
@@ -649,7 +828,7 @@ func TestGenPromptHandler(t *testing.T) {
 		{
 			name:       "op returns error",
 			promptName: "greet",
-			op: func(req *mcp.GetPromptRequest) ([]*mcp.PromptMessage, error) {
+			op: func(_ context.Context, req *mcp.GetPromptRequest) ([]*mcp.PromptMessage, error) {
 				return nil, errMissing
 			},
 			args:    map[string]string{},
@@ -668,7 +847,8 @@ func TestGenPromptHandler(t *testing.T) {
 					},
 				}
 
-				result, err := handler(t.Context(), req)
+				ctx := context.WithValue(t.Context(), ctxKey{}, "injected")
+				result, err := handler(ctx, req)
 
 				if tt.wantErr != nil {
 					if err == nil {

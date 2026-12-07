@@ -14,17 +14,12 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// ContextAware can be implemented by tool input types to receive the request
-// context. When a tool input type implements this interface, GenToolHandler
-// calls SetContext with the incoming context before invoking the operation.
+// ContextAware receives the request context before tool execution.
 type ContextAware interface {
 	SetContext(context.Context)
 }
 
-// ToolExecutionHook observes and can block generated MCP tool handler
-// execution. BeforeTool runs after ContextAware injection and before the tool
-// operation. If BeforeTool returns an error, the operation is not called.
-// AfterTool runs after the operation returns, including operation error cases.
+// ToolExecutionHook observes or blocks generated tool handlers.
 type ToolExecutionHook interface {
 	BeforeTool(ctx context.Context, toolName string, input any) error
 	AfterTool(ctx context.Context, toolName string, input any, err error)
@@ -36,10 +31,7 @@ type toolExecutionHookHolder struct {
 
 var defaultToolExecutionHook atomic.Pointer[toolExecutionHookHolder]
 
-// SetDefaultToolExecutionHook sets the process-wide hook used by generated
-// tool handlers. Passing nil clears the hook. Existing handlers read the hook
-// at execution time, so callers can install or replace the hook after tools are
-// registered.
+// SetDefaultToolExecutionHook installs or clears (nil) the process-wide tool hook.
 func SetDefaultToolExecutionHook(hook ToolExecutionHook) {
 	if hook == nil {
 		defaultToolExecutionHook.Store(nil)
@@ -56,13 +48,19 @@ func currentToolExecutionHook() ToolExecutionHook {
 	return holder.hook
 }
 
-// GenToolHandler creates a typed MCP tool handler that deserializes JSON input
-// into T, calls op, and returns the written output as text content.
+func requestIDAttr[P mcp.Params](req *mcp.ServerRequest[P]) slog.Attr {
+	if req != nil && req.GetID().IsValid() {
+		return slog.Any("request_id", req.GetID().Raw())
+	}
+	return slog.Attr{}
+}
+
+// GenToolHandler wraps op as a typed MCP tool handler returning text content.
 func GenToolHandler[T any](
 	toolName string, op func(T, io.Writer) error,
 ) mcp.ToolHandlerFor[T, any] {
 	return func(
-		ctx context.Context, _ *mcp.CallToolRequest, input T,
+		ctx context.Context, req *mcp.CallToolRequest, input T,
 	) (*mcp.CallToolResult, any, error) {
 		if ca, ok := any(&input).(ContextAware); ok {
 			ca.SetContext(ctx)
@@ -84,14 +82,15 @@ func GenToolHandler[T any](
 
 		if err != nil {
 			slog.ErrorContext(
-				ctx, err.Error(), "tool", toolName, "input", string(inputJSON),
+				ctx, err.Error(),
+				"tool", toolName, "input", string(inputJSON), requestIDAttr(req),
 			)
 			return nil, nil, err
 		}
 
 		slog.InfoContext(
 			ctx, toolName,
-			"input", string(inputJSON), "output_length", writer.Len(),
+			"input", string(inputJSON), "output_length", writer.Len(), requestIDAttr(req),
 		)
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{&mcp.TextContent{Text: writer.String()}},
@@ -99,12 +98,49 @@ func GenToolHandler[T any](
 	}
 }
 
-// GenToolHandlerWithMRTR creates a typed MCP tool handler that supports
-// multi round-trip requests (MRTR). Unlike GenToolHandler, the op receives
-// the full CallToolRequest so it can inspect InputResponses and return a
-// *CallToolResult directly (e.g. with InputRequests set for elicitation).
-// Return (nil, nil) from op to use the buffer content as a normal text
-// response.
+// GenStructuredToolHandler wraps op as a typed MCP tool handler returning structured content.
+func GenStructuredToolHandler[In, Out any](
+	toolName string, op func(In) (Out, error),
+) mcp.ToolHandlerFor[In, Out] {
+	return func(
+		ctx context.Context, req *mcp.CallToolRequest, input In,
+	) (*mcp.CallToolResult, Out, error) {
+		var zero Out
+		if ca, ok := any(&input).(ContextAware); ok {
+			ca.SetContext(ctx)
+		}
+		hook := currentToolExecutionHook()
+		if hook != nil {
+			if err := hook.BeforeTool(ctx, toolName, input); err != nil {
+				return nil, zero, err
+			}
+		}
+
+		output, err := op(input)
+		if hook != nil {
+			hook.AfterTool(ctx, toolName, input, err)
+		}
+
+		inputJSON, _ := json.Marshal(input)
+
+		if err != nil {
+			slog.ErrorContext(
+				ctx, err.Error(),
+				"tool", toolName, "input", string(inputJSON), requestIDAttr(req),
+			)
+			return nil, zero, err
+		}
+
+		slog.InfoContext(
+			ctx, toolName,
+			"input", string(inputJSON), "structured", true, requestIDAttr(req),
+		)
+		return nil, output, nil
+	}
+}
+
+// GenToolHandlerWithMRTR wraps op as a typed MCP tool handler supporting MRTR.
+// Returning (nil, nil) from op emits the buffer as text content.
 func GenToolHandlerWithMRTR[T any](
 	toolName string,
 	op func(context.Context, *mcp.CallToolRequest, T, io.Writer) (*mcp.CallToolResult, error),
@@ -132,21 +168,23 @@ func GenToolHandlerWithMRTR[T any](
 
 		if err != nil {
 			slog.ErrorContext(
-				ctx, err.Error(), "tool", toolName, "input", string(inputJSON),
+				ctx, err.Error(),
+				"tool", toolName, "input", string(inputJSON), requestIDAttr(req),
 			)
 			return nil, nil, err
 		}
 
 		if result != nil {
 			slog.InfoContext(
-				ctx, toolName, "input", string(inputJSON), "mrtr", true,
+				ctx, toolName,
+				"input", string(inputJSON), "mrtr", true, requestIDAttr(req),
 			)
 			return result, nil, nil
 		}
 
 		slog.InfoContext(
 			ctx, toolName,
-			"input", string(inputJSON), "output_length", writer.Len(),
+			"input", string(inputJSON), "output_length", writer.Len(), requestIDAttr(req),
 		)
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{&mcp.TextContent{Text: writer.String()}},
@@ -154,14 +192,7 @@ func GenToolHandlerWithMRTR[T any](
 	}
 }
 
-// ConfirmThen wraps a simple operation with a single-round confirmation
-// elicitation. On the first call (no InputResponses), it returns an
-// ElicitParams with the given message. On retry with "accept", it executes
-// the op. On "decline" or missing response, it returns a cancellation result.
-//
-// Usage:
-//
-//	GenToolHandlerWithMRTR("video-delete", ConfirmThen(msgFn, deleteFn))
+// ConfirmThen wraps op with a single-round confirmation elicitation.
 func ConfirmThen[T any](
 	msg func(T) string,
 	op func(T, io.Writer) error,
@@ -197,28 +228,26 @@ func ConfirmThen[T any](
 	}
 }
 
-// GenPromptHandler creates an MCP prompt handler that calls op and returns
-// the resulting messages directly.
+// GenPromptHandler wraps op as an MCP prompt handler.
 func GenPromptHandler(
 	name string,
-	op func(*mcp.GetPromptRequest) ([]*mcp.PromptMessage, error),
+	op func(context.Context, *mcp.GetPromptRequest) ([]*mcp.PromptMessage, error),
 ) mcp.PromptHandler {
 	return func(
 		ctx context.Context, req *mcp.GetPromptRequest,
 	) (*mcp.GetPromptResult, error) {
-		messages, err := op(req)
+		messages, err := op(ctx, req)
 		if err != nil {
-			slog.ErrorContext(ctx, err.Error(), "prompt", name)
+			slog.ErrorContext(ctx, err.Error(), "prompt", name, requestIDAttr(req))
 			return nil, err
 		}
 
-		slog.InfoContext(ctx, "prompt get", "prompt", name)
+		slog.InfoContext(ctx, "prompt get", "prompt", name, requestIDAttr(req))
 		return &mcp.GetPromptResult{Messages: messages}, nil
 	}
 }
 
-// GenResourceHandler creates an MCP resource handler that calls op and returns
-// the written output as a JSON resource.
+// GenResourceHandler wraps op as a text MCP resource handler.
 func GenResourceHandler(
 	name string, mimeType string,
 	op func(context.Context, *mcp.ReadResourceRequest, io.Writer) error,
@@ -229,12 +258,12 @@ func GenResourceHandler(
 		var writer bytes.Buffer
 		err := op(ctx, req, &writer)
 		if err != nil {
-			slog.ErrorContext(ctx, err.Error(), "uri", req.Params.URI)
+			slog.ErrorContext(ctx, err.Error(), "uri", req.Params.URI, requestIDAttr(req))
 			return nil, err
 		}
 
 		slog.InfoContext(
-			ctx, "resource read", "resource", name, "uri", req.Params.URI,
+			ctx, "resource read", "resource", name, "uri", req.Params.URI, requestIDAttr(req),
 		)
 		return &mcp.ReadResourceResult{
 			Contents: []*mcp.ResourceContents{
