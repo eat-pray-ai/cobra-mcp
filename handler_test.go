@@ -634,7 +634,7 @@ func TestConfirmThen(t *testing.T) {
 		run  func(t *testing.T)
 	}{
 		{
-			name: "first call returns elicitation request",
+			name: "first call returns elicitation request with signed RequestState",
 			run: func(t *testing.T) {
 				op := ConfirmThen(
 					func(input plainInput) string { return "Delete " + input.Name + "?" },
@@ -663,13 +663,13 @@ func TestConfirmThen(t *testing.T) {
 				if ep.Message != "Delete foo?" {
 					t.Errorf("message = %q, want %q", ep.Message, "Delete foo?")
 				}
-				if result.RequestState != "awaiting_confirm" {
-					t.Errorf("RequestState = %q, want %q", result.RequestState, "awaiting_confirm")
+				if result.RequestState == "" {
+					t.Error("expected non-empty signed RequestState")
 				}
 			},
 		},
 		{
-			name: "accept executes operation",
+			name: "accept with matching signed RequestState executes operation",
 			run: func(t *testing.T) {
 				op := ConfirmThen(
 					func(input plainInput) string { return "Confirm?" },
@@ -680,13 +680,22 @@ func TestConfirmThen(t *testing.T) {
 				)
 				handler := GenToolHandlerWithMRTR("test-tool", op)
 
+				first, _, err := handler(
+					t.Context(),
+					&mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{}},
+					plainInput{Name: "bar"},
+				)
+				if err != nil {
+					t.Fatalf("first call error: %v", err)
+				}
+
 				result, _, err := handler(
 					t.Context(),
 					&mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{
 						InputResponses: mcp.InputResponseMap{
 							"confirm": &mcp.ElicitResult{Action: "accept"},
 						},
-						RequestState: "awaiting_confirm",
+						RequestState: first.RequestState,
 					}},
 					plainInput{Name: "bar"},
 				)
@@ -696,6 +705,68 @@ func TestConfirmThen(t *testing.T) {
 				text := result.Content[0].(*mcp.TextContent).Text
 				if text != "deleted bar" {
 					t.Errorf("text = %q, want %q", text, "deleted bar")
+				}
+			},
+		},
+		{
+			name: "forged or tampered RequestState rejects without calling op",
+			run: func(t *testing.T) {
+				opCalled := false
+				op := ConfirmThen(
+					func(input plainInput) string { return "Delete " + input.Name + "?" },
+					func(input plainInput, w io.Writer) error {
+						opCalled = true
+						return nil
+					},
+				)
+				handler := GenToolHandlerWithMRTR("test-tool", op)
+
+				first, _, err := handler(
+					t.Context(),
+					&mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{}},
+					plainInput{Name: "foo"},
+				)
+				if err != nil {
+					t.Fatalf("first call error: %v", err)
+				}
+
+				result, _, err := handler(
+					t.Context(),
+					&mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{
+						InputResponses: mcp.InputResponseMap{
+							"confirm": &mcp.ElicitResult{Action: "accept"},
+						},
+						RequestState: first.RequestState,
+					}},
+					plainInput{Name: "all"},
+				)
+				if err != nil {
+					t.Fatalf("handler error: %v", err)
+				}
+				if !result.IsError {
+					t.Error("expected IsError for tampered input")
+				}
+				if opCalled {
+					t.Fatal("op must not be called when input does not match signed state")
+				}
+
+				result, _, err = handler(
+					t.Context(),
+					&mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{
+						InputResponses: mcp.InputResponseMap{
+							"confirm": &mcp.ElicitResult{Action: "accept"},
+						},
+					}},
+					plainInput{Name: "foo"},
+				)
+				if err != nil {
+					t.Fatalf("handler error: %v", err)
+				}
+				if !result.IsError {
+					t.Error("expected IsError for missing RequestState")
+				}
+				if opCalled {
+					t.Fatal("op must not be called without signed RequestState")
 				}
 			},
 		},
@@ -711,12 +782,22 @@ func TestConfirmThen(t *testing.T) {
 				)
 				handler := GenToolHandlerWithMRTR("test-tool", op)
 
+				first, _, err := handler(
+					t.Context(),
+					&mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{}},
+					plainInput{Name: "baz"},
+				)
+				if err != nil {
+					t.Fatalf("first call error: %v", err)
+				}
+
 				result, _, err := handler(
 					t.Context(),
 					&mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{
 						InputResponses: mcp.InputResponseMap{
 							"confirm": &mcp.ElicitResult{Action: "decline"},
 						},
+						RequestState: first.RequestState,
 					}},
 					plainInput{Name: "baz"},
 				)
@@ -744,12 +825,22 @@ func TestConfirmThen(t *testing.T) {
 				)
 				handler := GenToolHandlerWithMRTR("test-tool", op)
 
-				_, _, err := handler(
+				first, _, err := handler(
+					t.Context(),
+					&mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{}},
+					plainInput{Name: "x"},
+				)
+				if err != nil {
+					t.Fatalf("first call error: %v", err)
+				}
+
+				_, _, err = handler(
 					t.Context(),
 					&mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{
 						InputResponses: mcp.InputResponseMap{
 							"confirm": &mcp.ElicitResult{Action: "accept"},
 						},
+						RequestState: first.RequestState,
 					}},
 					plainInput{Name: "x"},
 				)

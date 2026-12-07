@@ -6,6 +6,10 @@ package cobramcp
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json/v2"
 	"io"
 	"log/slog"
@@ -192,22 +196,66 @@ func GenToolHandlerWithMRTR[T any](
 	}
 }
 
-// ConfirmThen wraps op with a single-round confirmation elicitation.
+func signConfirmState[T any](key []byte, input T) (string, error) {
+	payload, err := json.Marshal(input, json.Deterministic(true))
+	if err != nil {
+		return "", err
+	}
+	mac := hmac.New(sha256.New, key)
+	mac.Write(payload)
+	return hex.EncodeToString(mac.Sum(nil)), nil
+}
+
+func verifyConfirmState[T any](key []byte, input T, state string) bool {
+	if state == "" {
+		return false
+	}
+	got, err := hex.DecodeString(state)
+	if err != nil {
+		return false
+	}
+	payload, err := json.Marshal(input, json.Deterministic(true))
+	if err != nil {
+		return false
+	}
+	mac := hmac.New(sha256.New, key)
+	mac.Write(payload)
+	return hmac.Equal(got, mac.Sum(nil))
+}
+
+// ConfirmThen wraps op with a single-round confirmation elicitation using an
+// HMAC-signed RequestState bound to the input.
 func ConfirmThen[T any](
 	msg func(T) string,
 	op func(T, io.Writer) error,
 ) func(context.Context, *mcp.CallToolRequest, T, io.Writer) (*mcp.CallToolResult, error) {
+	var key [32]byte
+	_, _ = rand.Read(key[:])
+
 	return func(
 		_ context.Context, req *mcp.CallToolRequest, input T, w io.Writer,
 	) (*mcp.CallToolResult, error) {
-		if req.Params.InputResponses == nil {
+		if len(req.Params.InputResponses) == 0 {
+			state, err := signConfirmState(key[:], input)
+			if err != nil {
+				return nil, err
+			}
 			return &mcp.CallToolResult{
 				InputRequests: mcp.InputRequestMap{
 					"confirm": &mcp.ElicitParams{
 						Message: msg(input),
 					},
 				},
-				RequestState: "awaiting_confirm",
+				RequestState: state,
+			}, nil
+		}
+
+		if !verifyConfirmState(key[:], input, req.Params.RequestState) {
+			return &mcp.CallToolResult{
+				Content: []mcp.Content{
+					&mcp.TextContent{Text: "invalid confirmation state"},
+				},
+				IsError: true,
 			}, nil
 		}
 
