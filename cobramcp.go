@@ -1,15 +1,15 @@
 // Copyright 2026 eat-pray-ai & OpenWaygate
 // SPDX-License-Identifier: Apache-2.0
 
-// Package cobramcp bridges cobra CLI applications and the Model Context
-// Protocol (MCP). It provides a pre-configured MCP server and a cobra
-// command that starts the server in stdio or HTTP mode.
+// Package cobramcp bridges Cobra CLI applications and MCP servers.
 package cobramcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"time"
@@ -30,162 +30,113 @@ const (
 	statelessUsage = "Enable stateless HTTP mode (required for MCP 2026-07-28 clients)"
 
 	wellKnownOAuthPath = "/.well-known/oauth-protected-resource"
+
+	defaultPageSize        = 100
+	defaultReadHeaderTime  = 10 * time.Second
+	defaultShutdownTimeout = 10 * time.Second
 )
 
-// Config holds the settings used to create a new MCP server and its
-// accompanying cobra command.
+// Config configures the MCP server and cobra command.
 type Config struct {
-	// Name identifies the MCP server implementation (e.g. "yutu").
-	Name string
-
-	// Version is the implementation version reported to clients.
-	Version string
-
-	// Auth enables MCP OAuth authorization on the HTTP transport.
-	// When nil, no authentication is required (backward compatible).
-	Auth *AuthConfig
-
-	// HTTPOptions allows overriding the full StreamableHTTP options.
-	// When set, the --stateless flag still overrides HTTPOptions.Stateless.
-	// Fields like JSONResponse, MaxRequestBodyBytes, and
-	// PropagateRequestCancellation can be configured here.
-	HTTPOptions *mcp.StreamableHTTPOptions
-
-	// ListCacheTTL sets the TTL hint (in milliseconds) on */list responses.
-	// Clients MAY cache these results for this duration. Use this when the
-	// server's tool/resource set is static. Zero means no caching hint.
-	ListCacheTTL int
-
-	// ServerOptions configures the MCP server. Fields like Instructions,
-	// PageSize, and KeepAlive are set here directly.
-	// PageSize defaults to 100 if zero; KeepAlive defaults to 13s unless
-	// HTTPOptions.Stateless is true (in which case it stays 0).
+	Implementation *mcp.Implementation
+	Auth           *AuthConfig
+	// HTTPOptions configures streamable HTTP; --stateless overrides Stateless.
+	HTTPOptions  *mcp.StreamableHTTPOptions
+	StdioOptions *mcp.StdioTransport
+	// ServerOptions defaults PageSize to 100 and Capabilities to &mcp.ServerCapabilities{}.
 	ServerOptions *mcp.ServerOptions
-
-	// StdioOnly restricts the command to stdio mode. When true, no HTTP-related
-	// flags (--mode, --host, --port, --baseUrl, --stateless) are registered and
-	// the command always starts in stdio mode.
+	// StdioOnly hides HTTP flags and forces stdio mode.
 	StdioOnly bool
 }
 
-// AuthConfig enables MCP OAuth authorization on HTTP transport.
+// AuthConfig configures OAuth Bearer auth for HTTP mode.
 type AuthConfig struct {
-	// ResourceMetadata is the OAuth 2.0 Protected Resource Metadata (RFC 9728)
-	// served at the well-known endpoint.
-	// When nil, auto-constructed from BaseURL, AuthorizationServers, and Scopes.
-	ResourceMetadata *oauthex.ProtectedResourceMetadata
-
-	// ResourceMetadataURL is the URL returned in WWW-Authenticate headers
-	// so clients can discover the resource metadata.
-	// When empty, defaults to BaseURL + wellKnownOAuthPath.
-	ResourceMetadataURL string
-
-	// TokenVerifier validates Bearer tokens on incoming requests.
-	TokenVerifier auth.TokenVerifier
-
-	// Scopes are the required OAuth scopes for accessing the MCP endpoint.
-	Scopes []string
-
-	// AuthorizationServers lists the OAuth 2.0 authorization server URLs.
-	// Used when auto-constructing ResourceMetadata.
+	// ResourceMetadata is served at /.well-known/oauth-protected-resource;
+	// auto-derived from baseUrl, AuthorizationServers, and BearerOptions.Scopes when nil.
+	ResourceMetadata     *oauthex.ProtectedResourceMetadata
+	TokenVerifier        auth.TokenVerifier
+	BearerOptions        *auth.RequireBearerTokenOptions
 	AuthorizationServers []string
 }
 
-// ServerAndCommand creates a new MCP server and a cobra command that starts
-// it. The caller registers tools and resources on the returned server, then
-// adds the returned command to their root cobra command.
+// ServerAndCommand creates an MCP server and its "mcp" cobra subcommand.
 func ServerAndCommand(cfg *Config) (*mcp.Server, *cobra.Command) {
 	server := newServer(cfg)
 	cmd := newCommand(cfg, server)
 	return server, cmd
 }
 
-func newServer(cfg *Config) *mcp.Server {
-	impl := &mcp.Implementation{
-		Name:    cfg.Name,
-		Version: cfg.Version,
+func serverImpl(cfg *Config) *mcp.Implementation {
+	if cfg != nil && cfg.Implementation != nil {
+		return cfg.Implementation
 	}
+	return &mcp.Implementation{}
+}
+
+func newServer(cfg *Config) *mcp.Server {
+	impl := serverImpl(cfg)
 
 	var opts mcp.ServerOptions
-	if cfg.ServerOptions != nil {
+	if cfg != nil && cfg.ServerOptions != nil {
 		opts = *cfg.ServerOptions
 	}
 	if opts.PageSize == 0 {
-		opts.PageSize = 100
+		opts.PageSize = defaultPageSize
 	}
-	if opts.KeepAlive == 0 && !isStateless(cfg) {
-		opts.KeepAlive = 13 * time.Second
+	if opts.Capabilities == nil {
+		opts.Capabilities = &mcp.ServerCapabilities{}
 	}
 
-	server := mcp.NewServer(impl, &opts)
-	if cfg.ListCacheTTL > 0 {
-		server.AddReceivingMiddleware(listCacheTTLMiddleware(cfg.ListCacheTTL))
-	}
-	return server
+	return mcp.NewServer(impl, &opts)
 }
 
-func isStateless(cfg *Config) bool {
-	return cfg.HTTPOptions != nil && cfg.HTTPOptions.Stateless
-}
-
-func listCacheTTLMiddleware(ttl int) mcp.Middleware {
-	return func(next mcp.MethodHandler) mcp.MethodHandler {
-		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-			res, err := next(ctx, method, req)
-			if err != nil {
-				return res, err
-			}
-			switch r := res.(type) {
-			case *mcp.ListToolsResult:
-				r.TTLMs = ttl
-			case *mcp.ListPromptsResult:
-				r.TTLMs = ttl
-			case *mcp.ListResourcesResult:
-				r.TTLMs = ttl
-			case *mcp.ListResourceTemplatesResult:
-				r.TTLMs = ttl
-			}
-			return res, err
-		}
-	}
-}
-
-// NewHTTPHandler creates a streamable-HTTP handler for the given MCP server.
-// It wraps mcp.NewStreamableHTTPHandler without any auth middleware, so
-// callers can layer their own authentication and routing on top.
+// NewHTTPHandler creates an unauthenticated streamable-HTTP handler for server.
 func NewHTTPHandler(server *mcp.Server, opts *mcp.StreamableHTTPOptions) http.Handler {
 	return mcp.NewStreamableHTTPHandler(
 		func(*http.Request) *mcp.Server { return server }, opts,
 	)
 }
 
-func buildHTTPHandler(cfg *Config, server *mcp.Server, stateless bool) http.Handler {
+func buildHTTPHandler(cfg *Config, server *mcp.Server, authCfg *AuthConfig, stateless bool) http.Handler {
 	var opts mcp.StreamableHTTPOptions
-	if cfg.HTTPOptions != nil {
+	if cfg != nil && cfg.HTTPOptions != nil {
 		opts = *cfg.HTTPOptions
 	}
 	opts.Stateless = stateless
+	if opts.OnRequestSummary == nil {
+		opts.OnRequestSummary = defaultRequestSummaryLogger
+	}
 	handler := NewHTTPHandler(server, &opts)
-	if cfg.Auth == nil {
+	if authCfg == nil {
 		return handler
 	}
 	mux := http.NewServeMux()
 	mux.Handle(
 		wellKnownOAuthPath,
-		auth.ProtectedResourceMetadataHandler(cfg.Auth.ResourceMetadata),
+		auth.ProtectedResourceMetadataHandler(authCfg.ResourceMetadata),
 	)
 	authMiddleware := auth.RequireBearerToken(
-		cfg.Auth.TokenVerifier,
-		&auth.RequireBearerTokenOptions{
-			Scopes:              cfg.Auth.Scopes,
-			ResourceMetadataURL: cfg.Auth.ResourceMetadataURL,
-		},
+		authCfg.TokenVerifier,
+		authCfg.BearerOptions,
 	)
 	mux.Handle("/mcp", authMiddleware(handler))
 	return mux
 }
 
+func defaultRequestSummaryLogger(ctx context.Context, summary mcp.StreamableHTTPRequestSummary) {
+	slog.DebugContext(
+		ctx, "mcp http request",
+		"method", summary.Method,
+		"id", summary.RequestID.Raw(),
+		"notification", summary.IsNotification,
+		"response", summary.IsResponse,
+	)
+}
+
 func newCommand(cfg *Config, server *mcp.Server) *cobra.Command {
+	if cfg == nil {
+		cfg = &Config{}
+	}
 	var (
 		mode      string
 		host      string
@@ -205,26 +156,35 @@ func newCommand(cfg *Config, server *mcp.Server) *cobra.Command {
 
 			var err error
 			ctx := cmd.Context()
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			impl := serverImpl(cfg)
 
 			slog.InfoContext(
 				ctx, "starting MCP server",
 				"mode", mode,
-				"version", cfg.Version,
+				"name", impl.Name,
+				"version", impl.Version,
 			)
 
 			switch mode {
 			case "stdio":
+				var stdio mcp.StdioTransport
+				if cfg.StdioOptions != nil {
+					stdio = *cfg.StdioOptions
+				}
 				t := &mcp.LoggingTransport{
-					Transport: &mcp.StdioTransport{},
+					Transport: &stdio,
 					Writer:    os.Stderr,
 				}
 				err = server.Run(ctx, t)
 			case "http":
 				addr := fmt.Sprintf("%s:%d", host, port)
+				var resolvedAuth *AuthConfig
 				if cfg.Auth != nil {
-					resolveAuthDefaults(cfg.Auth, baseURL, addr)
-				}
-				if cfg.Auth == nil {
+					resolvedAuth = resolveAuthDefaults(cfg.Auth, baseURL, addr)
+				} else {
 					slog.WarnContext(
 						ctx,
 						"no authentication configured; all MCP tools are exposed to any reachable client",
@@ -232,10 +192,13 @@ func newCommand(cfg *Config, server *mcp.Server) *cobra.Command {
 				}
 				url := fmt.Sprintf("http://%s/mcp", addr)
 				slog.InfoContext(
-					ctx, "http server configuration", "url", url, "auth", cfg.Auth != nil,
+					ctx, "http server configuration",
+					"url", url,
+					"stateless", stateless,
+					"auth", resolvedAuth != nil,
 				)
-				httpHandler := buildHTTPHandler(cfg, server, stateless)
-				err = http.ListenAndServe(addr, httpHandler)
+				httpHandler := buildHTTPHandler(cfg, server, resolvedAuth, stateless)
+				err = serveHTTP(ctx, addr, httpHandler)
 			default:
 				slog.ErrorContext(
 					ctx, "invalid mode",
@@ -265,18 +228,57 @@ func newCommand(cfg *Config, server *mcp.Server) *cobra.Command {
 	return cmd
 }
 
-func resolveAuthDefaults(auth *AuthConfig, baseURL, addr string) {
+func serveHTTP(ctx context.Context, addr string, handler http.Handler) error {
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", addr)
+	if err != nil {
+		return err
+	}
+
+	srv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: defaultReadHeaderTime,
+	}
+
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultShutdownTimeout)
+			defer cancel()
+			_ = srv.Shutdown(shutdownCtx)
+		case <-done:
+		}
+	}()
+
+	err = srv.Serve(ln)
+	close(done)
+	if errors.Is(err, http.ErrServerClosed) && ctx.Err() != nil {
+		return nil
+	}
+	return err
+}
+
+func resolveAuthDefaults(src *AuthConfig, baseURL, addr string) *AuthConfig {
+	resolved := *src
+	var bearerOpts auth.RequireBearerTokenOptions
+	if src.BearerOptions != nil {
+		bearerOpts = *src.BearerOptions
+	}
+
 	if baseURL == "" {
 		baseURL = fmt.Sprintf("http://%s", addr)
 	}
-	if auth.ResourceMetadataURL == "" {
-		auth.ResourceMetadataURL = baseURL + wellKnownOAuthPath
+	if bearerOpts.ResourceMetadataURL == "" {
+		bearerOpts.ResourceMetadataURL = baseURL + wellKnownOAuthPath
 	}
-	if auth.ResourceMetadata == nil {
-		auth.ResourceMetadata = &oauthex.ProtectedResourceMetadata{
+	resolved.BearerOptions = &bearerOpts
+
+	if resolved.ResourceMetadata == nil {
+		resolved.ResourceMetadata = &oauthex.ProtectedResourceMetadata{
 			Resource:             baseURL + "/mcp",
-			AuthorizationServers: auth.AuthorizationServers,
-			ScopesSupported:      auth.Scopes,
+			AuthorizationServers: resolved.AuthorizationServers,
+			ScopesSupported:      bearerOpts.Scopes,
 		}
 	}
+	return &resolved
 }

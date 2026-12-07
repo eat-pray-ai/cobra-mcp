@@ -9,6 +9,7 @@ import (
 	"encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,20 +20,45 @@ import (
 
 func mockVerifier() auth.TokenVerifier {
 	return func(ctx context.Context, token string, req *http.Request) (*auth.TokenInfo, error) {
-		if token == "valid-token" {
+		switch token {
+		case "valid-token":
 			return &auth.TokenInfo{
 				Scopes:     []string{"read"},
 				Expiration: time.Now().Add(time.Hour),
 				UserID:     "user-123",
 				Extra:      map[string]any{"access_token": token},
 			}, nil
+		case "session-bound-token":
+			return &auth.TokenInfo{
+				Scopes: []string{"read"},
+				UserID: "user-123",
+			}, nil
+		case "slightly-expired-token":
+			return &auth.TokenInfo{
+				Scopes:     []string{"read"},
+				Expiration: time.Now().Add(-2 * time.Second),
+				UserID:     "user-123",
+			}, nil
 		}
 		return nil, auth.ErrInvalidToken
 	}
 }
 
+func testImpl() *mcp.Implementation {
+	return &mcp.Implementation{
+		Name:        "test-app",
+		Title:       "Test App",
+		Description: "Test MCP server",
+		Version:     "1.0.0",
+		WebsiteURL:  "https://example.com",
+	}
+}
+
 func TestServerAndCommand(t *testing.T) {
-	cfg := &Config{Name: "test-app", Version: "1.0.0", ServerOptions: &mcp.ServerOptions{Instructions: "test instructions"}}
+	cfg := &Config{
+		Implementation: testImpl(),
+		ServerOptions:  &mcp.ServerOptions{Instructions: "test instructions"},
+	}
 	server, cmd := ServerAndCommand(cfg)
 
 	if server == nil {
@@ -52,18 +78,23 @@ func TestNewServer(t *testing.T) {
 		cfg  *Config
 	}{
 		{
+			name: "nil config",
+			cfg:  nil,
+		},
+		{
 			name: "defaults",
-			cfg:  &Config{Name: "s", Version: "1.0.0"},
+			cfg:  &Config{Implementation: &mcp.Implementation{Name: "s", Version: "1.0.0"}},
 		},
 		{
 			name: "custom server options",
 			cfg: &Config{
-				Name:    "s",
-				Version: "1.0.0",
+				Implementation: &mcp.Implementation{Name: "s", Version: "1.0.0"},
 				ServerOptions: &mcp.ServerOptions{
-					Instructions: "custom",
-					PageSize:     50,
-					KeepAlive:    5 * time.Second,
+					Instructions:              "custom",
+					PageSize:                  50,
+					KeepAlive:                 5 * time.Second,
+					KeepAliveFailureThreshold: 3,
+					SupportedProtocolVersions: []string{"2026-07-28", "2025-11-25"},
 				},
 			},
 		},
@@ -76,6 +107,84 @@ func TestNewServer(t *testing.T) {
 				t.Fatal("expected non-nil server")
 			}
 		})
+	}
+}
+
+func TestNewServer_DiscoverMetadataCapabilitiesAndCacheable(t *testing.T) {
+	ctx := t.Context()
+	cfg := &Config{
+		Implementation: testImpl(),
+		ServerOptions: &mcp.ServerOptions{
+			Instructions: "use carefully",
+			SetCacheable: func(_ context.Context, _ mcp.Request, c *mcp.Cacheable) {
+				if c.TTLMs == 0 {
+					c.TTLMs = 30_000
+				}
+				c.CacheScope = "private"
+			},
+		},
+	}
+	server := newServer(cfg)
+	mcp.AddTool(server, &mcp.Tool{Name: "ping"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "pong"}}}, nil, nil
+	})
+
+	t1, t2 := mcp.NewInMemoryTransports()
+	if _, err := server.Connect(ctx, t1, nil); err != nil {
+		t.Fatalf("server.Connect: %v", err)
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: "client", Version: "1.0.0"}, nil)
+	cs, err := client.Connect(ctx, t2, nil)
+	if err != nil {
+		t.Fatalf("client.Connect: %v", err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	info := cs.InitializeResult().ServerInfo
+	if info.Title != "Test App" {
+		t.Errorf("ServerInfo.Title = %q, want %q", info.Title, "Test App")
+	}
+	if info.Description != "Test MCP server" {
+		t.Errorf("ServerInfo.Description = %q, want %q", info.Description, "Test MCP server")
+	}
+	if info.WebsiteURL != "https://example.com" {
+		t.Errorf("ServerInfo.WebsiteURL = %q, want %q", info.WebsiteURL, "https://example.com")
+	}
+
+	discover, err := cs.Discover(ctx, nil)
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	capsJSON, err := json.Marshal(discover.Capabilities)
+	if err != nil {
+		t.Fatalf("marshal capabilities: %v", err)
+	}
+	var capsMap map[string]any
+	if err := json.Unmarshal(capsJSON, &capsMap); err != nil {
+		t.Fatalf("unmarshal capabilities: %v", err)
+	}
+	if _, hasLogging := capsMap["logging"]; hasLogging {
+		t.Errorf("expected deprecated logging capability to be omitted by default, got %s", capsJSON)
+	}
+	if discover.Capabilities.Tools == nil {
+		t.Fatal("expected tools capability to be inferred")
+	}
+	if discover.TTLMs != 30_000 {
+		t.Errorf("discover.TTLMs = %d, want 30000", discover.TTLMs)
+	}
+	if discover.CacheScope != "private" {
+		t.Errorf("discover.CacheScope = %q, want %q", discover.CacheScope, "private")
+	}
+
+	toolsRes, err := cs.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	if toolsRes.TTLMs != 30_000 {
+		t.Errorf("toolsRes.TTLMs = %d, want 30000", toolsRes.TTLMs)
+	}
+	if toolsRes.CacheScope != "private" {
+		t.Errorf("toolsRes.CacheScope = %q, want %q", toolsRes.CacheScope, "private")
 	}
 }
 
@@ -110,7 +219,7 @@ func TestNewCommand_Flags(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := &Config{Name: "test", Version: "0.1.0"}
+			cfg := &Config{Implementation: &mcp.Implementation{Name: "test", Version: "0.1.0"}}
 			cmd := newCommand(cfg, newServer(cfg))
 
 			for k, v := range tt.overrides {
@@ -145,7 +254,11 @@ func TestNewCommand_Flags(t *testing.T) {
 }
 
 func TestStdioOnly(t *testing.T) {
-	cfg := &Config{Name: "test", Version: "0.1.0", StdioOnly: true}
+	cfg := &Config{
+		Implementation: &mcp.Implementation{Name: "test", Version: "0.1.0"},
+		StdioOptions:   &mcp.StdioTransport{MaxLineLength: 1 << 20},
+		StdioOnly:      true,
+	}
 	server, cmd := ServerAndCommand(cfg)
 
 	if server == nil {
@@ -172,9 +285,13 @@ func TestResolveAuthDefaults(t *testing.T) {
 		wantPreset      bool
 	}{
 		{
-			name: "all empty derives from addr",
+			name: "all empty derives from addr without mutating input",
 			auth: &AuthConfig{
-				Scopes:               []string{"read", "write"},
+				BearerOptions: &auth.RequireBearerTokenOptions{
+					Scopes:                 []string{"read", "write"},
+					ClockSkew:              5 * time.Second,
+					AllowMissingExpiration: true,
+				},
 				AuthorizationServers: []string{"https://auth.example.com"},
 			},
 			baseURL:         "",
@@ -184,9 +301,8 @@ func TestResolveAuthDefaults(t *testing.T) {
 			wantAuthServers: []string{"https://auth.example.com"},
 		},
 		{
-			name: "explicit baseURL used",
+			name: "explicit baseURL used with nil BearerOptions",
 			auth: &AuthConfig{
-				Scopes:               []string{"read"},
 				AuthorizationServers: []string{"https://auth.example.com"},
 			},
 			baseURL:         "https://mcp.example.com",
@@ -198,10 +314,12 @@ func TestResolveAuthDefaults(t *testing.T) {
 		{
 			name: "preset values not overwritten",
 			auth: &AuthConfig{
-				ResourceMetadata:    &oauthex.ProtectedResourceMetadata{Resource: "http://custom/mcp"},
-				ResourceMetadataURL: "http://custom/.well-known/oauth-protected-resource",
-				TokenVerifier:       mockVerifier(),
-				Scopes:              []string{"read"},
+				ResourceMetadata: &oauthex.ProtectedResourceMetadata{Resource: "http://custom/mcp"},
+				BearerOptions: &auth.RequireBearerTokenOptions{
+					ResourceMetadataURL: "http://custom/.well-known/oauth-protected-resource",
+					Scopes:              []string{"read"},
+				},
+				TokenVerifier: mockVerifier(),
 			},
 			baseURL:     "http://should-not-override",
 			addr:        "127.0.0.1:9999",
@@ -212,46 +330,75 @@ func TestResolveAuthDefaults(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			preset := tt.auth.ResourceMetadata
-			resolveAuthDefaults(tt.auth, tt.baseURL, tt.addr)
+			origMeta := tt.auth.ResourceMetadata
+			origBearer := tt.auth.BearerOptions
+			var origMetaURL string
+			if origBearer != nil {
+				origMetaURL = origBearer.ResourceMetadataURL
+			}
 
-			if tt.auth.ResourceMetadataURL != tt.wantMetaURL {
-				t.Errorf("ResourceMetadataURL = %q, want %q", tt.auth.ResourceMetadataURL, tt.wantMetaURL)
+			got := resolveAuthDefaults(tt.auth, tt.baseURL, tt.addr)
+
+			if tt.auth.ResourceMetadata != origMeta {
+				t.Error("resolveAuthDefaults mutated input ResourceMetadata")
+			}
+			if origBearer != nil && origBearer.ResourceMetadataURL != origMetaURL {
+				t.Error("resolveAuthDefaults mutated input BearerOptions.ResourceMetadataURL")
+			}
+
+			if got.BearerOptions == nil {
+				t.Fatal("expected non-nil resolved BearerOptions")
+			}
+			if got.BearerOptions.ResourceMetadataURL != tt.wantMetaURL {
+				t.Errorf("ResourceMetadataURL = %q, want %q", got.BearerOptions.ResourceMetadataURL, tt.wantMetaURL)
 			}
 			if tt.wantPreset {
-				if tt.auth.ResourceMetadata != preset {
+				if got.ResourceMetadata != origMeta {
 					t.Error("ResourceMetadata was overwritten")
 				}
 				return
 			}
-			if tt.auth.ResourceMetadata == nil {
+			if got.ResourceMetadata == nil {
 				t.Fatal("expected ResourceMetadata to be auto-constructed")
 			}
-			if tt.auth.ResourceMetadata.Resource != tt.wantResource {
-				t.Errorf("Resource = %q, want %q", tt.auth.ResourceMetadata.Resource, tt.wantResource)
+			if got.ResourceMetadata.Resource != tt.wantResource {
+				t.Errorf("Resource = %q, want %q", got.ResourceMetadata.Resource, tt.wantResource)
 			}
-			if len(tt.auth.ResourceMetadata.AuthorizationServers) != len(tt.wantAuthServers) {
-				t.Fatalf("AuthorizationServers = %v, want %v", tt.auth.ResourceMetadata.AuthorizationServers, tt.wantAuthServers)
+			if len(got.ResourceMetadata.AuthorizationServers) != len(tt.wantAuthServers) {
+				t.Fatalf("AuthorizationServers = %v, want %v", got.ResourceMetadata.AuthorizationServers, tt.wantAuthServers)
 			}
-			for i, s := range tt.auth.ResourceMetadata.AuthorizationServers {
+			for i, s := range got.ResourceMetadata.AuthorizationServers {
 				if s != tt.wantAuthServers[i] {
 					t.Errorf("AuthorizationServers[%d] = %q, want %q", i, s, tt.wantAuthServers[i])
+				}
+			}
+			if origBearer != nil {
+				if got.BearerOptions.ClockSkew != origBearer.ClockSkew {
+					t.Errorf("ClockSkew = %v, want %v", got.BearerOptions.ClockSkew, origBearer.ClockSkew)
+				}
+				if got.BearerOptions.AllowMissingExpiration != origBearer.AllowMissingExpiration {
+					t.Errorf("AllowMissingExpiration = %v, want %v", got.BearerOptions.AllowMissingExpiration, origBearer.AllowMissingExpiration)
 				}
 			}
 		})
 	}
 }
 
-func authConfig() *AuthConfig {
+func authConfig(opts *auth.RequireBearerTokenOptions) *AuthConfig {
+	if opts == nil {
+		opts = &auth.RequireBearerTokenOptions{
+			ResourceMetadataURL: "http://localhost:8216/.well-known/oauth-protected-resource",
+			Scopes:              []string{"read"},
+		}
+	}
 	return &AuthConfig{
 		ResourceMetadata: &oauthex.ProtectedResourceMetadata{
 			Resource:             "http://localhost:8216/mcp",
 			AuthorizationServers: []string{"https://accounts.google.com"},
 			ScopesSupported:      []string{"read"},
 		},
-		ResourceMetadataURL: "http://localhost:8216/.well-known/oauth-protected-resource",
-		TokenVerifier:       mockVerifier(),
-		Scopes:              []string{"read"},
+		TokenVerifier: mockVerifier(),
+		BearerOptions: opts,
 	}
 }
 
@@ -274,14 +421,14 @@ func TestHTTPMode_Auth(t *testing.T) {
 		},
 		{
 			name:       "unauthenticated returns 401",
-			auth:       authConfig(),
+			auth:       authConfig(nil),
 			method:     "POST",
 			path:       "/mcp",
 			wantStatus: http.StatusUnauthorized,
 		},
 		{
 			name:       "invalid token returns 401",
-			auth:       authConfig(),
+			auth:       authConfig(nil),
 			method:     "POST",
 			path:       "/mcp",
 			token:      "invalid-token",
@@ -289,15 +436,39 @@ func TestHTTPMode_Auth(t *testing.T) {
 		},
 		{
 			name:       "valid token passes",
-			auth:       authConfig(),
+			auth:       authConfig(nil),
 			method:     "POST",
 			path:       "/mcp",
 			token:      "valid-token",
 			wantStatus: -1, // any non-401
 		},
 		{
+			name: "AllowMissingExpiration accepts session-bound token",
+			auth: authConfig(&auth.RequireBearerTokenOptions{
+				ResourceMetadataURL:    "http://localhost:8216/.well-known/oauth-protected-resource",
+				Scopes:                 []string{"read"},
+				AllowMissingExpiration: true,
+			}),
+			method:     "POST",
+			path:       "/mcp",
+			token:      "session-bound-token",
+			wantStatus: -1,
+		},
+		{
+			name: "ClockSkew tolerates slightly expired token",
+			auth: authConfig(&auth.RequireBearerTokenOptions{
+				ResourceMetadataURL: "http://localhost:8216/.well-known/oauth-protected-resource",
+				Scopes:              []string{"read"},
+				ClockSkew:           10 * time.Second,
+			}),
+			method:     "POST",
+			path:       "/mcp",
+			token:      "slightly-expired-token",
+			wantStatus: -1,
+		},
+		{
 			name:       "metadata endpoint returns resource info",
-			auth:       authConfig(),
+			auth:       authConfig(nil),
 			method:     "GET",
 			path:       "/.well-known/oauth-protected-resource",
 			wantStatus: http.StatusOK,
@@ -325,12 +496,15 @@ func TestHTTPMode_Auth(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := &Config{Name: "test", Version: "0.1.0", Auth: tt.auth}
+			cfg := &Config{
+				Implementation: &mcp.Implementation{Name: "test", Version: "0.1.0"},
+				Auth:           tt.auth,
+			}
 			server := newServer(cfg)
 			mcp.AddTool(server, &mcp.Tool{Name: "echo"}, func(ctx context.Context, req *mcp.CallToolRequest, input struct{}) (*mcp.CallToolResult, any, error) {
 				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil, nil
 			})
-			handler := buildHTTPHandler(cfg, server, false)
+			handler := buildHTTPHandler(cfg, server, tt.auth, false)
 
 			req := httptest.NewRequest(tt.method, tt.path, nil)
 			if tt.token != "" {
@@ -398,12 +572,12 @@ func TestHTTPMode_Stateless(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := &Config{Name: "test", Version: "0.1.0"}
+			cfg := &Config{Implementation: &mcp.Implementation{Name: "test", Version: "0.1.0"}}
 			server := newServer(cfg)
 			mcp.AddTool(server, &mcp.Tool{Name: "echo"}, func(ctx context.Context, req *mcp.CallToolRequest, input struct{}) (*mcp.CallToolResult, any, error) {
 				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil, nil
 			})
-			handler := buildHTTPHandler(cfg, server, true)
+			handler := buildHTTPHandler(cfg, server, nil, true)
 
 			var req *http.Request
 			if tt.body != "" {
@@ -438,7 +612,7 @@ func TestBuildHTTPHandler_HTTPOptions(t *testing.T) {
 	}{
 		{
 			name:       "custom options with stateless override",
-			opts:       &mcp.StreamableHTTPOptions{MaxRequestBodyBytes: 1024},
+			opts:       &mcp.StreamableHTTPOptions{MaxRequestBodyBytes: 1024, StreamKeepAlive: 15 * time.Second},
 			stateless:  true,
 			method:     "GET",
 			wantStatus: http.StatusMethodNotAllowed,
@@ -461,9 +635,12 @@ func TestBuildHTTPHandler_HTTPOptions(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := &Config{Name: "test", Version: "0.1.0", HTTPOptions: tt.opts}
+			cfg := &Config{
+				Implementation: &mcp.Implementation{Name: "test", Version: "0.1.0"},
+				HTTPOptions:    tt.opts,
+			}
 			server := newServer(cfg)
-			handler := buildHTTPHandler(cfg, server, tt.stateless)
+			handler := buildHTTPHandler(cfg, server, nil, tt.stateless)
 
 			req := httptest.NewRequest(tt.method, "/mcp", nil)
 			rr := httptest.NewRecorder()
@@ -473,5 +650,61 @@ func TestBuildHTTPHandler_HTTPOptions(t *testing.T) {
 				t.Errorf("status = %d, want %d", rr.Code, tt.wantStatus)
 			}
 		})
+	}
+}
+
+func TestBuildHTTPHandler_OnRequestSummary(t *testing.T) {
+	var seen atomic.Pointer[mcp.StreamableHTTPRequestSummary]
+	cfg := &Config{
+		Implementation: &mcp.Implementation{Name: "test", Version: "0.1.0"},
+		HTTPOptions: &mcp.StreamableHTTPOptions{
+			OnRequestSummary: func(_ context.Context, summary mcp.StreamableHTTPRequestSummary) {
+				s := summary
+				seen.Store(&s)
+			},
+		},
+	}
+	server := newServer(cfg)
+	handler := buildHTTPHandler(cfg, server, nil, true)
+
+	body := `{"jsonrpc":"2.0","id":42,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}`
+	req := httptest.NewRequest("POST", "/mcp", bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rr.Code)
+	}
+	got := seen.Load()
+	if got == nil {
+		t.Fatal("expected OnRequestSummary to be called")
+	}
+	if got.Method != "initialize" {
+		t.Errorf("summary.Method = %q, want %q", got.Method, "initialize")
+	}
+	if got.RequestID.Raw() != int64(42) {
+		t.Errorf("summary.RequestID = %v, want 42", got.RequestID.Raw())
+	}
+}
+
+func TestServeHTTP_GracefulShutdown(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- serveHTTP(ctx, "127.0.0.1:0", http.NewServeMux())
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("serveHTTP returned error on cancel: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("serveHTTP did not shut down after context cancel")
 	}
 }
