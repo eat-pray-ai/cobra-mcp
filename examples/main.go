@@ -1,3 +1,6 @@
+// Copyright 2026 eat-pray-ai & OpenWaygate
+// SPDX-License-Identifier: Apache-2.0
+
 package main
 
 import (
@@ -7,14 +10,13 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"time"
 
 	cobramcp "github.com/eat-pray-ai/cobra-mcp"
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/spf13/cobra"
 )
-
-// --- Tool: hello ---
 
 type HelloInput struct {
 	Name string `json:"name"`
@@ -36,23 +38,48 @@ var helloSchema = &jsonschema.Schema{
 	},
 }
 
-// --- Resource: version ---
+type AddInput struct {
+	A int `json:"a"`
+	B int `json:"b"`
+}
+
+type AddOutput struct {
+	Sum int `json:"sum"`
+}
+
+func add(input AddInput) (AddOutput, error) {
+	return AddOutput{Sum: input.A + input.B}, nil
+}
+
+var addInputSchema = &jsonschema.Schema{
+	Type:     "object",
+	Required: []string{"a", "b"},
+	Properties: map[string]*jsonschema.Schema{
+		"a": {Type: "integer", Description: "First addend"},
+		"b": {Type: "integer", Description: "Second addend"},
+	},
+}
+
+var addOutputSchema = &jsonschema.Schema{
+	Type:     "object",
+	Required: []string{"sum"},
+	Properties: map[string]*jsonschema.Schema{
+		"sum": {Type: "integer", Description: "Sum of a and b"},
+	},
+}
 
 func version(_ context.Context, _ *mcp.ReadResourceRequest, w io.Writer) error {
 	_, err := fmt.Fprintf(w, `{"version":"0.1.0"}`)
 	return err
 }
 
-// --- Prompt: review ---
-func review(req *mcp.GetPromptRequest) ([]*mcp.PromptMessage, error) {
+func review(_ context.Context, req *mcp.GetPromptRequest) ([]*mcp.PromptMessage, error) {
 	code := req.Params.Arguments["code"]
 	return []*mcp.PromptMessage{
 		{Role: "user", Content: &mcp.TextContent{Text: "Review this code:\n" + code}},
 		{Role: "assistant", Content: &mcp.TextContent{Text: "I'll review for correctness and style."}},
 	}, nil
 }
-
-// --- Tool hook: audit/logging ---
 
 type toolLogger struct{}
 
@@ -69,16 +96,25 @@ func (toolLogger) AfterTool(ctx context.Context, toolName string, input any, err
 	slog.InfoContext(ctx, "tool finished", "tool", toolName)
 }
 
-// --- Wiring ---
 var server, mcpCmd = cobramcp.ServerAndCommand(
 	&cobramcp.Config{
-		Name:    "myapp",
-		Version: "0.1.0",
+		Implementation: &mcp.Implementation{
+			Name:        "myapp",
+			Title:       "My App",
+			Description: "A demo CLI with MCP support",
+			Version:     "0.1.0",
+		},
 		ServerOptions: &mcp.ServerOptions{
 			Instructions: "A demo CLI with MCP support",
+			SetCacheable: func(_ context.Context, _ mcp.Request, c *mcp.Cacheable) {
+				if c.TTLMs == 0 {
+					c.TTLMs = 60_000
+				}
+			},
 		},
 		HTTPOptions: &mcp.StreamableHTTPOptions{
 			PropagateRequestCancellation: true,
+			StreamKeepAlive:              30 * time.Second,
 		},
 	},
 )
@@ -103,6 +139,15 @@ func init() {
 			Description: "Say hello to someone by name",
 			InputSchema: helloSchema,
 		}, cobramcp.GenToolHandler("hello", hello),
+	)
+
+	mcp.AddTool(
+		server, &mcp.Tool{
+			Name: "add", Title: "Add numbers",
+			Description:  "Add two integers and return structured output",
+			InputSchema:  addInputSchema,
+			OutputSchema: addOutputSchema,
+		}, cobramcp.GenStructuredToolHandler("add", add),
 	)
 
 	server.AddResource(
