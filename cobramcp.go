@@ -5,6 +5,7 @@
 package cobramcp
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -80,9 +81,7 @@ func newServer(cfg *Config) *mcp.Server {
 	if cfg != nil && cfg.ServerOptions != nil {
 		opts = *cfg.ServerOptions
 	}
-	if opts.PageSize == 0 {
-		opts.PageSize = defaultPageSize
-	}
+	opts.PageSize = cmp.Or(opts.PageSize, defaultPageSize)
 	if opts.Capabilities == nil {
 		opts.Capabilities = &mcp.ServerCapabilities{}
 	}
@@ -155,10 +154,7 @@ func newCommand(cfg *Config, server *mcp.Server) *cobra.Command {
 			}
 
 			var err error
-			ctx := cmd.Context()
-			if ctx == nil {
-				ctx = context.Background()
-			}
+			ctx := cmp.Or(cmd.Context(), context.Background())
 			impl := serverImpl(cfg)
 
 			slog.InfoContext(
@@ -239,19 +235,14 @@ func serveHTTP(ctx context.Context, addr string, handler http.Handler) error {
 		ReadHeaderTimeout: defaultReadHeaderTime,
 	}
 
-	done := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultShutdownTimeout)
-			defer cancel()
-			_ = srv.Shutdown(shutdownCtx)
-		case <-done:
-		}
-	}()
+	stop := context.AfterFunc(ctx, func() {
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultShutdownTimeout)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	})
+	defer stop()
 
 	err = srv.Serve(ln)
-	close(done)
 	if errors.Is(err, http.ErrServerClosed) && ctx.Err() != nil {
 		return nil
 	}
@@ -265,12 +256,8 @@ func resolveAuthDefaults(src *AuthConfig, baseURL, addr string) *AuthConfig {
 		bearerOpts = *src.BearerOptions
 	}
 
-	if baseURL == "" {
-		baseURL = fmt.Sprintf("http://%s", addr)
-	}
-	if bearerOpts.ResourceMetadataURL == "" {
-		bearerOpts.ResourceMetadataURL = baseURL + wellKnownOAuthPath
-	}
+	baseURL = cmp.Or(baseURL, "http://"+addr)
+	bearerOpts.ResourceMetadataURL = cmp.Or(bearerOpts.ResourceMetadataURL, baseURL+wellKnownOAuthPath)
 	resolved.BearerOptions = &bearerOpts
 
 	if resolved.ResourceMetadata == nil {

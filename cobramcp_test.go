@@ -9,6 +9,7 @@ import (
 	"encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -364,13 +365,8 @@ func TestResolveAuthDefaults(t *testing.T) {
 			if got.ResourceMetadata.Resource != tt.wantResource {
 				t.Errorf("Resource = %q, want %q", got.ResourceMetadata.Resource, tt.wantResource)
 			}
-			if len(got.ResourceMetadata.AuthorizationServers) != len(tt.wantAuthServers) {
-				t.Fatalf("AuthorizationServers = %v, want %v", got.ResourceMetadata.AuthorizationServers, tt.wantAuthServers)
-			}
-			for i, s := range got.ResourceMetadata.AuthorizationServers {
-				if s != tt.wantAuthServers[i] {
-					t.Errorf("AuthorizationServers[%d] = %q, want %q", i, s, tt.wantAuthServers[i])
-				}
+			if !slices.Equal(got.ResourceMetadata.AuthorizationServers, tt.wantAuthServers) {
+				t.Errorf("AuthorizationServers = %v, want %v", got.ResourceMetadata.AuthorizationServers, tt.wantAuthServers)
 			}
 			if origBearer != nil {
 				if got.BearerOptions.ClockSkew != origBearer.ClockSkew {
@@ -506,7 +502,7 @@ func TestHTTPMode_Auth(t *testing.T) {
 			})
 			handler := buildHTTPHandler(cfg, server, tt.auth, false)
 
-			req := httptest.NewRequest(tt.method, tt.path, nil)
+			req := httptest.NewRequestWithContext(t.Context(), tt.method, tt.path, nil)
 			if tt.token != "" {
 				req.Header.Set("Authorization", "Bearer "+tt.token)
 			}
@@ -581,9 +577,9 @@ func TestHTTPMode_Stateless(t *testing.T) {
 
 			var req *http.Request
 			if tt.body != "" {
-				req = httptest.NewRequest(tt.method, "/mcp", bytes.NewBufferString(tt.body))
+				req = httptest.NewRequestWithContext(t.Context(), tt.method, "/mcp", bytes.NewBufferString(tt.body))
 			} else {
-				req = httptest.NewRequest(tt.method, "/mcp", nil)
+				req = httptest.NewRequestWithContext(t.Context(), tt.method, "/mcp", nil)
 			}
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("Accept", "application/json, text/event-stream")
@@ -642,7 +638,7 @@ func TestBuildHTTPHandler_HTTPOptions(t *testing.T) {
 			server := newServer(cfg)
 			handler := buildHTTPHandler(cfg, server, nil, tt.stateless)
 
-			req := httptest.NewRequest(tt.method, "/mcp", nil)
+			req := httptest.NewRequestWithContext(t.Context(), tt.method, "/mcp", nil)
 			rr := httptest.NewRecorder()
 			handler.ServeHTTP(rr, req)
 
@@ -659,8 +655,7 @@ func TestBuildHTTPHandler_OnRequestSummary(t *testing.T) {
 		Implementation: &mcp.Implementation{Name: "test", Version: "0.1.0"},
 		HTTPOptions: &mcp.StreamableHTTPOptions{
 			OnRequestSummary: func(_ context.Context, summary mcp.StreamableHTTPRequestSummary) {
-				s := summary
-				seen.Store(&s)
+				seen.Store(new(summary))
 			},
 		},
 	}
@@ -668,7 +663,7 @@ func TestBuildHTTPHandler_OnRequestSummary(t *testing.T) {
 	handler := buildHTTPHandler(cfg, server, nil, true)
 
 	body := `{"jsonrpc":"2.0","id":42,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}`
-	req := httptest.NewRequest("POST", "/mcp", bytes.NewBufferString(body))
+	req := httptest.NewRequestWithContext(t.Context(), "POST", "/mcp", bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	rr := httptest.NewRecorder()

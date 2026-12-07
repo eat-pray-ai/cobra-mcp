@@ -8,6 +8,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"io"
+	"slices"
 	"testing"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -250,13 +251,8 @@ func TestGenStructuredToolHandler(t *testing.T) {
 					t.Errorf("out = %+v, want {Greeting:ok Count:2}", out)
 				}
 				want := []string{"before", "op", "after"}
-				if len(events) != len(want) {
+				if !slices.Equal(events, want) {
 					t.Fatalf("events = %v, want %v", events, want)
-				}
-				for i := range want {
-					if events[i] != want[i] {
-						t.Fatalf("events = %v, want %v", events, want)
-					}
 				}
 			},
 		},
@@ -359,13 +355,8 @@ func TestGenToolHandlerToolExecutionHook(t *testing.T) {
 		t.Fatal("expected non-nil result")
 	}
 	want := []string{"before", "op", "after"}
-	if len(events) != len(want) {
+	if !slices.Equal(events, want) {
 		t.Fatalf("events = %v, want %v", events, want)
-	}
-	for i := range want {
-		if events[i] != want[i] {
-			t.Fatalf("events = %v, want %v", events, want)
-		}
 	}
 }
 
@@ -618,13 +609,8 @@ func TestGenToolHandlerWithMRTRToolExecutionHook(t *testing.T) {
 		t.Fatal("expected non-nil result")
 	}
 	want := []string{"before", "op", "after"}
-	if len(events) != len(want) {
+	if !slices.Equal(events, want) {
 		t.Fatalf("events = %v, want %v", events, want)
-	}
-	for i := range want {
-		if events[i] != want[i] {
-			t.Fatalf("events = %v, want %v", events, want)
-		}
 	}
 }
 
