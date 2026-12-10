@@ -76,7 +76,7 @@ myapp mcp --mode http --port 8080 --baseUrl https://mcp.example.com
 
 | Field | Default | Description |
 |---|---|---|
-| `Implementation` | `&{}` | `*mcp.Implementation` |
+| `Implementation` | required | `*mcp.Implementation` |
 | `Auth` | `nil` | `*AuthConfig` (HTTP only) |
 | `HTTPOptions` | `nil` | `*mcp.StreamableHTTPOptions` (`--stateless` overrides `Stateless`) |
 | `StdioOptions` | `nil` | `*mcp.StdioTransport` |
@@ -93,7 +93,7 @@ Defaults:
 | Field | Description |
 |---|---|
 | `ResourceMetadata` | `*oauthex.ProtectedResourceMetadata` served at `/.well-known/oauth-protected-resource` (auto-derived if `nil`) |
-| `TokenVerifier` | `auth.TokenVerifier` |
+| `TokenVerifier` | `auth.TokenVerifier` (required) |
 | `BearerOptions` | `*auth.RequireBearerTokenOptions` (`ResourceMetadataURL` auto-derived if empty) |
 | `AuthorizationServers` | Issuer URLs for auto-derived `ResourceMetadata` |
 
