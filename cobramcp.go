@@ -13,6 +13,8 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/auth"
@@ -61,24 +63,26 @@ type AuthConfig struct {
 }
 
 // ServerAndCommand creates an MCP server and its "mcp" cobra subcommand.
+// It panics if cfg or cfg.Implementation is nil, or if cfg.Auth is non-nil
+// with a nil TokenVerifier.
 func ServerAndCommand(cfg *Config) (*mcp.Server, *cobra.Command) {
+	if cfg == nil {
+		panic("cobramcp: nil Config")
+	}
+	if cfg.Implementation == nil {
+		panic("cobramcp: nil Config.Implementation")
+	}
+	if cfg.Auth != nil && cfg.Auth.TokenVerifier == nil {
+		panic("cobramcp: nil AuthConfig.TokenVerifier")
+	}
 	server := newServer(cfg)
 	cmd := newCommand(cfg, server)
 	return server, cmd
 }
 
-func serverImpl(cfg *Config) *mcp.Implementation {
-	if cfg != nil && cfg.Implementation != nil {
-		return cfg.Implementation
-	}
-	return &mcp.Implementation{}
-}
-
 func newServer(cfg *Config) *mcp.Server {
-	impl := serverImpl(cfg)
-
 	var opts mcp.ServerOptions
-	if cfg != nil && cfg.ServerOptions != nil {
+	if cfg.ServerOptions != nil {
 		opts = *cfg.ServerOptions
 	}
 	opts.PageSize = cmp.Or(opts.PageSize, defaultPageSize)
@@ -86,7 +90,7 @@ func newServer(cfg *Config) *mcp.Server {
 		opts.Capabilities = &mcp.ServerCapabilities{}
 	}
 
-	return mcp.NewServer(impl, &opts)
+	return mcp.NewServer(cfg.Implementation, &opts)
 }
 
 // NewHTTPHandler creates an unauthenticated streamable-HTTP handler for server.
@@ -98,7 +102,7 @@ func NewHTTPHandler(server *mcp.Server, opts *mcp.StreamableHTTPOptions) http.Ha
 
 func buildHTTPHandler(cfg *Config, server *mcp.Server, authCfg *AuthConfig, stateless bool) http.Handler {
 	var opts mcp.StreamableHTTPOptions
-	if cfg != nil && cfg.HTTPOptions != nil {
+	if cfg.HTTPOptions != nil {
 		opts = *cfg.HTTPOptions
 	}
 	opts.Stateless = stateless
@@ -106,19 +110,19 @@ func buildHTTPHandler(cfg *Config, server *mcp.Server, authCfg *AuthConfig, stat
 		opts.OnRequestSummary = defaultRequestSummaryLogger
 	}
 	handler := NewHTTPHandler(server, &opts)
-	if authCfg == nil {
-		return handler
-	}
 	mux := http.NewServeMux()
-	mux.Handle(
-		wellKnownOAuthPath,
-		auth.ProtectedResourceMetadataHandler(authCfg.ResourceMetadata),
-	)
-	authMiddleware := auth.RequireBearerToken(
-		authCfg.TokenVerifier,
-		authCfg.BearerOptions,
-	)
-	mux.Handle("/mcp", authMiddleware(handler))
+	if authCfg != nil {
+		mux.Handle(
+			wellKnownOAuthPath,
+			auth.ProtectedResourceMetadataHandler(authCfg.ResourceMetadata),
+		)
+		authMiddleware := auth.RequireBearerToken(
+			authCfg.TokenVerifier,
+			authCfg.BearerOptions,
+		)
+		handler = authMiddleware(handler)
+	}
+	mux.Handle("/mcp", handler)
 	return mux
 }
 
@@ -133,9 +137,6 @@ func defaultRequestSummaryLogger(ctx context.Context, summary mcp.StreamableHTTP
 }
 
 func newCommand(cfg *Config, server *mcp.Server) *cobra.Command {
-	if cfg == nil {
-		cfg = &Config{}
-	}
 	var (
 		mode      string
 		host      string
@@ -148,24 +149,24 @@ func newCommand(cfg *Config, server *mcp.Server) *cobra.Command {
 		Use:   "mcp",
 		Short: mcpShort,
 		Long:  mcpLong,
-		Run: func(cmd *cobra.Command, args []string) {
+		RunE: func(cmd *cobra.Command, args []string) error {
 			if cfg.StdioOnly {
 				mode = "stdio"
 			}
 
 			var err error
 			ctx := cmp.Or(cmd.Context(), context.Background())
-			impl := serverImpl(cfg)
 
 			slog.InfoContext(
 				ctx, "starting MCP server",
 				"mode", mode,
-				"name", impl.Name,
-				"version", impl.Version,
+				"name", cfg.Implementation.Name,
+				"version", cfg.Implementation.Version,
 			)
 
 			switch mode {
 			case "stdio":
+				cmd.SilenceUsage = true
 				var stdio mcp.StdioTransport
 				if cfg.StdioOptions != nil {
 					stdio = *cfg.StdioOptions
@@ -176,20 +177,22 @@ func newCommand(cfg *Config, server *mcp.Server) *cobra.Command {
 				}
 				err = server.Run(ctx, t)
 			case "http":
-				addr := fmt.Sprintf("%s:%d", host, port)
+				cmd.SilenceUsage = true
+				addr := net.JoinHostPort(host, strconv.Itoa(port))
+				effectiveBaseURL := strings.TrimRight(cmp.Or(baseURL, "http://"+addr), "/")
 				var resolvedAuth *AuthConfig
 				if cfg.Auth != nil {
-					resolvedAuth = resolveAuthDefaults(cfg.Auth, baseURL, addr)
+					resolvedAuth = resolveAuthDefaults(cfg.Auth, effectiveBaseURL)
 				} else {
 					slog.WarnContext(
 						ctx,
 						"no authentication configured; all MCP tools are exposed to any reachable client",
 					)
 				}
-				url := fmt.Sprintf("http://%s/mcp", addr)
 				slog.InfoContext(
 					ctx, "http server configuration",
-					"url", url,
+					"addr", addr,
+					"url", effectiveBaseURL+"/mcp",
 					"stateless", stateless,
 					"auth", resolvedAuth != nil,
 				)
@@ -200,7 +203,7 @@ func newCommand(cfg *Config, server *mcp.Server) *cobra.Command {
 					ctx, "invalid mode",
 					"mode", mode, "valid_modes", "stdio, http",
 				)
-				os.Exit(1)
+				return fmt.Errorf("invalid mode %q (valid modes: stdio, http)", mode)
 			}
 
 			if err != nil {
@@ -208,8 +211,9 @@ func newCommand(cfg *Config, server *mcp.Server) *cobra.Command {
 					ctx, "starting server failed",
 					"error", err, "mode", mode,
 				)
-				os.Exit(1)
+				return err
 			}
+			return nil
 		},
 	}
 
@@ -249,14 +253,14 @@ func serveHTTP(ctx context.Context, addr string, handler http.Handler) error {
 	return err
 }
 
-func resolveAuthDefaults(src *AuthConfig, baseURL, addr string) *AuthConfig {
+func resolveAuthDefaults(src *AuthConfig, baseURL string) *AuthConfig {
 	resolved := *src
 	var bearerOpts auth.RequireBearerTokenOptions
 	if src.BearerOptions != nil {
 		bearerOpts = *src.BearerOptions
 	}
 
-	baseURL = cmp.Or(baseURL, "http://"+addr)
+	baseURL = strings.TrimRight(baseURL, "/")
 	bearerOpts.ResourceMetadataURL = cmp.Or(bearerOpts.ResourceMetadataURL, baseURL+wellKnownOAuthPath)
 	resolved.BearerOptions = &bearerOpts
 

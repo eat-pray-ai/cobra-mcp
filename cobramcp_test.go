@@ -73,7 +73,7 @@ func TestServerAndCommand(t *testing.T) {
 	}
 }
 
-func TestNewServer(t *testing.T) {
+func TestServerAndCommand_InvalidConfig(t *testing.T) {
 	tests := []struct {
 		name string
 		cfg  *Config
@@ -82,6 +82,36 @@ func TestNewServer(t *testing.T) {
 			name: "nil config",
 			cfg:  nil,
 		},
+		{
+			name: "nil implementation",
+			cfg:  &Config{},
+		},
+		{
+			name: "auth without token verifier",
+			cfg: &Config{
+				Implementation: testImpl(),
+				Auth:           &AuthConfig{},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("expected panic")
+				}
+			}()
+			ServerAndCommand(tt.cfg)
+		})
+	}
+}
+
+func TestNewServer(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  *Config
+	}{
 		{
 			name: "defaults",
 			cfg:  &Config{Implementation: &mcp.Implementation{Name: "s", Version: "1.0.0"}},
@@ -274,19 +304,29 @@ func TestStdioOnly(t *testing.T) {
 	}
 }
 
+func TestNewCommand_InvalidMode(t *testing.T) {
+	_, cmd := ServerAndCommand(&Config{Implementation: testImpl()})
+	cmd.SetArgs([]string{"--mode", "invalid"})
+	cmd.SilenceErrors = true
+	cmd.SilenceUsage = true
+
+	if err := cmd.ExecuteContext(t.Context()); err == nil {
+		t.Fatal("expected error for invalid mode")
+	}
+}
+
 func TestResolveAuthDefaults(t *testing.T) {
 	tests := []struct {
 		name            string
 		auth            *AuthConfig
 		baseURL         string
-		addr            string
 		wantMetaURL     string
 		wantResource    string
 		wantAuthServers []string
 		wantPreset      bool
 	}{
 		{
-			name: "all empty derives from addr without mutating input",
+			name: "derives metadata without mutating input",
 			auth: &AuthConfig{
 				BearerOptions: &auth.RequireBearerTokenOptions{
 					Scopes:                 []string{"read", "write"},
@@ -295,19 +335,17 @@ func TestResolveAuthDefaults(t *testing.T) {
 				},
 				AuthorizationServers: []string{"https://auth.example.com"},
 			},
-			baseURL:         "",
-			addr:            "127.0.0.1:8216",
+			baseURL:         "http://127.0.0.1:8216",
 			wantMetaURL:     "http://127.0.0.1:8216/.well-known/oauth-protected-resource",
 			wantResource:    "http://127.0.0.1:8216/mcp",
 			wantAuthServers: []string{"https://auth.example.com"},
 		},
 		{
-			name: "explicit baseURL used with nil BearerOptions",
+			name: "explicit baseURL with trailing slash and nil BearerOptions",
 			auth: &AuthConfig{
 				AuthorizationServers: []string{"https://auth.example.com"},
 			},
-			baseURL:         "https://mcp.example.com",
-			addr:            "0.0.0.0:8216",
+			baseURL:         "https://mcp.example.com/",
 			wantMetaURL:     "https://mcp.example.com/.well-known/oauth-protected-resource",
 			wantResource:    "https://mcp.example.com/mcp",
 			wantAuthServers: []string{"https://auth.example.com"},
@@ -323,7 +361,6 @@ func TestResolveAuthDefaults(t *testing.T) {
 				TokenVerifier: mockVerifier(),
 			},
 			baseURL:     "http://should-not-override",
-			addr:        "127.0.0.1:9999",
 			wantMetaURL: "http://custom/.well-known/oauth-protected-resource",
 			wantPreset:  true,
 		},
@@ -338,7 +375,7 @@ func TestResolveAuthDefaults(t *testing.T) {
 				origMetaURL = origBearer.ResourceMetadataURL
 			}
 
-			got := resolveAuthDefaults(tt.auth, tt.baseURL, tt.addr)
+			got := resolveAuthDefaults(tt.auth, tt.baseURL)
 
 			if tt.auth.ResourceMetadata != origMeta {
 				t.Error("resolveAuthDefaults mutated input ResourceMetadata")
@@ -486,7 +523,14 @@ func TestHTTPMode_Auth(t *testing.T) {
 			auth:       nil,
 			method:     "GET",
 			path:       "/.well-known/oauth-protected-resource",
-			wantStatus: -2, // not 200
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:       "no auth rejects non-mcp path",
+			auth:       nil,
+			method:     "POST",
+			path:       "/other",
+			wantStatus: http.StatusNotFound,
 		},
 	}
 
@@ -515,10 +559,6 @@ func TestHTTPMode_Auth(t *testing.T) {
 			case -1: // not 401
 				if rr.Code == http.StatusUnauthorized {
 					t.Errorf("got 401, expected non-401")
-				}
-			case -2: // not 200
-				if rr.Code == http.StatusOK {
-					t.Errorf("got 200, expected non-200")
 				}
 			default:
 				if rr.Code != tt.wantStatus {
