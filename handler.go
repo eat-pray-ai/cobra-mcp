@@ -13,6 +13,7 @@ import (
 	"encoding/json/v2"
 	"io"
 	"log/slog"
+	"reflect"
 	"sync/atomic"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -29,11 +30,7 @@ type ToolExecutionHook interface {
 	AfterTool(ctx context.Context, toolName string, input any, err error)
 }
 
-type toolExecutionHookHolder struct {
-	hook ToolExecutionHook
-}
-
-var defaultToolExecutionHook atomic.Pointer[toolExecutionHookHolder]
+var defaultToolExecutionHook atomic.Pointer[ToolExecutionHook]
 
 // SetDefaultToolExecutionHook installs or clears (nil) the process-wide tool hook.
 func SetDefaultToolExecutionHook(hook ToolExecutionHook) {
@@ -41,15 +38,14 @@ func SetDefaultToolExecutionHook(hook ToolExecutionHook) {
 		defaultToolExecutionHook.Store(nil)
 		return
 	}
-	defaultToolExecutionHook.Store(&toolExecutionHookHolder{hook: hook})
+	defaultToolExecutionHook.Store(&hook)
 }
 
 func currentToolExecutionHook() ToolExecutionHook {
-	holder := defaultToolExecutionHook.Load()
-	if holder == nil {
-		return nil
+	if hook := defaultToolExecutionHook.Load(); hook != nil {
+		return *hook
 	}
-	return holder.hook
+	return nil
 }
 
 func requestIDAttr[P mcp.Params](req *mcp.ServerRequest[P]) slog.Attr {
@@ -59,47 +55,57 @@ func requestIDAttr[P mcp.Params](req *mcp.ServerRequest[P]) slog.Attr {
 	return slog.Attr{}
 }
 
+func injectContext[T any](ctx context.Context, input *T) {
+	if ca, ok := any(input).(ContextAware); ok {
+		ca.SetContext(ctx)
+		return
+	}
+	if ca, ok := any(*input).(ContextAware); ok {
+		if rv := reflect.ValueOf(*input); rv.Kind() != reflect.Pointer || !rv.IsNil() {
+			ca.SetContext(ctx)
+		}
+	}
+}
+
+func runTool[In, Out any](
+	ctx context.Context, req *mcp.CallToolRequest, toolName string, input In,
+	op func(In) (Out, error),
+) (Out, string, error) {
+	var zero Out
+	injectContext(ctx, &input)
+	hook := currentToolExecutionHook()
+	if hook != nil {
+		if err := hook.BeforeTool(ctx, toolName, input); err != nil {
+			return zero, "", err
+		}
+	}
+
+	out, err := op(input)
+	if hook != nil {
+		hook.AfterTool(ctx, toolName, input, err)
+	}
+
+	inputJSON, _ := json.Marshal(input)
+	if err != nil {
+		slog.ErrorContext(
+			ctx, err.Error(), "tool", toolName,
+			"input", string(inputJSON), requestIDAttr(req),
+		)
+		return zero, "", err
+	}
+	return out, string(inputJSON), nil
+}
+
 // GenToolHandler wraps op as a typed MCP tool handler returning text content.
 func GenToolHandler[T any](
 	toolName string, op func(T, io.Writer) error,
 ) mcp.ToolHandlerFor[T, any] {
-	return func(
-		ctx context.Context, req *mcp.CallToolRequest, input T,
-	) (*mcp.CallToolResult, any, error) {
-		if ca, ok := any(&input).(ContextAware); ok {
-			ca.SetContext(ctx)
-		}
-		hook := currentToolExecutionHook()
-		if hook != nil {
-			if err := hook.BeforeTool(ctx, toolName, input); err != nil {
-				return nil, nil, err
-			}
-		}
-
-		var writer bytes.Buffer
-		err := op(input, &writer)
-		if hook != nil {
-			hook.AfterTool(ctx, toolName, input, err)
-		}
-
-		inputJSON, _ := json.Marshal(input)
-
-		if err != nil {
-			slog.ErrorContext(
-				ctx, err.Error(),
-				"tool", toolName, "input", string(inputJSON), requestIDAttr(req),
-			)
-			return nil, nil, err
-		}
-
-		slog.InfoContext(
-			ctx, toolName,
-			"input", string(inputJSON), "output_length", writer.Len(), requestIDAttr(req),
-		)
-		return &mcp.CallToolResult{
-			Content: []mcp.Content{&mcp.TextContent{Text: writer.String()}},
-		}, nil, nil
-	}
+	return GenToolHandlerWithMRTR(
+		toolName,
+		func(_ context.Context, _ *mcp.CallToolRequest, input T, w io.Writer) (*mcp.CallToolResult, error) {
+			return nil, op(input, w)
+		},
+	)
 }
 
 // GenStructuredToolHandler wraps op as a typed MCP tool handler returning structured content.
@@ -109,35 +115,15 @@ func GenStructuredToolHandler[In, Out any](
 	return func(
 		ctx context.Context, req *mcp.CallToolRequest, input In,
 	) (*mcp.CallToolResult, Out, error) {
-		var zero Out
-		if ca, ok := any(&input).(ContextAware); ok {
-			ca.SetContext(ctx)
-		}
-		hook := currentToolExecutionHook()
-		if hook != nil {
-			if err := hook.BeforeTool(ctx, toolName, input); err != nil {
-				return nil, zero, err
-			}
-		}
-
-		output, err := op(input)
-		if hook != nil {
-			hook.AfterTool(ctx, toolName, input, err)
-		}
-
-		inputJSON, _ := json.Marshal(input)
-
+		output, inputJSON, err := runTool(ctx, req, toolName, input, op)
 		if err != nil {
-			slog.ErrorContext(
-				ctx, err.Error(),
-				"tool", toolName, "input", string(inputJSON), requestIDAttr(req),
-			)
+			var zero Out
 			return nil, zero, err
 		}
 
 		slog.InfoContext(
-			ctx, toolName,
-			"input", string(inputJSON), "structured", true, requestIDAttr(req),
+			ctx, toolName, "input", inputJSON,
+			"structured", true, requestIDAttr(req),
 		)
 		return nil, output, nil
 	}
@@ -152,43 +138,28 @@ func GenToolHandlerWithMRTR[T any](
 	return func(
 		ctx context.Context, req *mcp.CallToolRequest, input T,
 	) (*mcp.CallToolResult, any, error) {
-		if ca, ok := any(&input).(ContextAware); ok {
-			ca.SetContext(ctx)
-		}
-		hook := currentToolExecutionHook()
-		if hook != nil {
-			if err := hook.BeforeTool(ctx, toolName, input); err != nil {
-				return nil, nil, err
-			}
-		}
-
 		var writer bytes.Buffer
-		result, err := op(ctx, req, input, &writer)
-		if hook != nil {
-			hook.AfterTool(ctx, toolName, input, err)
-		}
-
-		inputJSON, _ := json.Marshal(input)
-
+		result, inputJSON, err := runTool(
+			ctx, req, toolName, input,
+			func(in T) (*mcp.CallToolResult, error) {
+				return op(ctx, req, in, &writer)
+			},
+		)
 		if err != nil {
-			slog.ErrorContext(
-				ctx, err.Error(),
-				"tool", toolName, "input", string(inputJSON), requestIDAttr(req),
-			)
 			return nil, nil, err
 		}
 
 		if result != nil {
 			slog.InfoContext(
-				ctx, toolName,
-				"input", string(inputJSON), "mrtr", true, requestIDAttr(req),
+				ctx, toolName, "input", inputJSON,
+				"mrtr", true, requestIDAttr(req),
 			)
 			return result, nil, nil
 		}
 
 		slog.InfoContext(
-			ctx, toolName,
-			"input", string(inputJSON), "output_length", writer.Len(), requestIDAttr(req),
+			ctx, toolName, "input", inputJSON,
+			"output_length", writer.Len(), requestIDAttr(req),
 		)
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{&mcp.TextContent{Text: writer.String()}},
@@ -196,14 +167,22 @@ func GenToolHandlerWithMRTR[T any](
 	}
 }
 
-func signConfirmState[T any](key []byte, input T) (string, error) {
+func confirmStateMAC[T any](key []byte, input T) ([]byte, error) {
 	payload, err := json.Marshal(input, json.Deterministic(true))
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	mac := hmac.New(sha256.New, key)
 	mac.Write(payload)
-	return hex.EncodeToString(mac.Sum(nil)), nil
+	return mac.Sum(nil), nil
+}
+
+func signConfirmState[T any](key []byte, input T) (string, error) {
+	sum, err := confirmStateMAC(key, input)
+	if err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(sum), nil
 }
 
 func verifyConfirmState[T any](key []byte, input T, state string) bool {
@@ -214,13 +193,8 @@ func verifyConfirmState[T any](key []byte, input T, state string) bool {
 	if err != nil {
 		return false
 	}
-	payload, err := json.Marshal(input, json.Deterministic(true))
-	if err != nil {
-		return false
-	}
-	mac := hmac.New(sha256.New, key)
-	mac.Write(payload)
-	return hmac.Equal(got, mac.Sum(nil))
+	want, err := confirmStateMAC(key, input)
+	return err == nil && hmac.Equal(got, want)
 }
 
 // ConfirmThen wraps op with a single-round confirmation elicitation using an
@@ -260,7 +234,7 @@ func ConfirmThen[T any](
 		}
 
 		resp, ok := req.Params.InputResponses["confirm"].(*mcp.ElicitResult)
-		if !ok || resp.Action != "accept" {
+		if !ok || resp == nil || resp.Action != "accept" {
 			return &mcp.CallToolResult{
 				Content: []mcp.Content{
 					&mcp.TextContent{Text: "canceled by user"},
@@ -269,10 +243,7 @@ func ConfirmThen[T any](
 			}, nil
 		}
 
-		if err := op(input, w); err != nil {
-			return nil, err
-		}
-		return nil, nil
+		return nil, op(input, w)
 	}
 }
 
@@ -306,7 +277,10 @@ func GenResourceHandler(
 		var writer bytes.Buffer
 		err := op(ctx, req, &writer)
 		if err != nil {
-			slog.ErrorContext(ctx, err.Error(), "uri", req.Params.URI, requestIDAttr(req))
+			slog.ErrorContext(
+				ctx, err.Error(), "resource", name,
+				"uri", req.Params.URI, requestIDAttr(req),
+			)
 			return nil, err
 		}
 

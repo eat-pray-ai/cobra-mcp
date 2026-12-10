@@ -91,6 +91,31 @@ func TestGenToolHandler(t *testing.T) {
 			},
 		},
 		{
+			name: "injects context into pointer ContextAware input",
+			run: func(t *testing.T) {
+				handler := GenToolHandler(
+					"test-tool",
+					func(input *contextAwareInput, w io.Writer) error {
+						if input == nil {
+							return nil
+						}
+						if val := input.ctx.Value(ctxKey{}); val != "injected" {
+							t.Errorf("context value = %v, want 'injected'", val)
+						}
+						return nil
+					},
+				)
+
+				ctx := context.WithValue(t.Context(), ctxKey{}, "injected")
+				if _, _, err := handler(ctx, &mcp.CallToolRequest{}, &contextAwareInput{Name: "test"}); err != nil {
+					t.Fatalf("handler returned error: %v", err)
+				}
+				if _, _, err := handler(ctx, &mcp.CallToolRequest{}, nil); err != nil {
+					t.Fatalf("handler with nil pointer returned error: %v", err)
+				}
+			},
+		},
+		{
 			name: "plain input returns text content",
 			run: func(t *testing.T) {
 				handler := GenToolHandler(
@@ -796,6 +821,45 @@ func TestConfirmThen(t *testing.T) {
 				text := result.Content[0].(*mcp.TextContent).Text
 				if text != "canceled by user" {
 					t.Errorf("text = %q, want %q", text, "canceled by user")
+				}
+			},
+		},
+		{
+			name: "nil ElicitResult returns cancellation without panicking",
+			run: func(t *testing.T) {
+				op := ConfirmThen(
+					func(input plainInput) string { return "Confirm?" },
+					func(input plainInput, w io.Writer) error {
+						t.Error("op should not be called on nil ElicitResult")
+						return nil
+					},
+				)
+				handler := GenToolHandlerWithMRTR("test-tool", op)
+
+				first, _, err := handler(
+					t.Context(),
+					&mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{}},
+					plainInput{Name: "baz"},
+				)
+				if err != nil {
+					t.Fatalf("first call error: %v", err)
+				}
+
+				result, _, err := handler(
+					t.Context(),
+					&mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{
+						InputResponses: mcp.InputResponseMap{
+							"confirm": (*mcp.ElicitResult)(nil),
+						},
+						RequestState: first.RequestState,
+					}},
+					plainInput{Name: "baz"},
+				)
+				if err != nil {
+					t.Fatalf("handler returned error: %v", err)
+				}
+				if !result.IsError {
+					t.Error("expected IsError to be true")
 				}
 			},
 		},
